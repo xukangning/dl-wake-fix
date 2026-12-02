@@ -71,9 +71,17 @@ private enum Kind: String, Codable {
     case splitOrUnknownFullScreen
 }
 
+private func spansFullScreen(_ rect: CGRect, on display: CGRect) -> Bool {
+    let tolerance: CGFloat = 24
+    return abs(rect.minX - display.minX) <= tolerance && abs(rect.maxX - display.maxX) <= tolerance &&
+        rect.height >= display.height * 0.75 && rect.minY >= display.minY - tolerance &&
+        rect.maxY <= display.maxY + tolerance &&
+        (abs(rect.minY - display.minY) <= tolerance || abs(rect.maxY - display.maxY) <= tolerance)
+}
+
 private func kind(isFullScreen: Bool, rect: CGRect, display: CGRect?) -> Kind {
     guard isFullScreen else { return .ordinary }
-    guard let display, nearlyEqual(rect, display, tolerance: 24) else { return .splitOrUnknownFullScreen }
+    guard let display, spansFullScreen(rect, on: display) else { return .splitOrUnknownFullScreen }
     return .standaloneFullScreen
 }
 
@@ -120,12 +128,21 @@ private struct Window {
 }
 
 private func matchesBaseline(_ window: Window, _ entry: SavedWindow, _ panel: Panel) -> Bool {
-    guard window.kind == entry.kind else { return false }
-    if entry.kind == .standaloneFullScreen {
-        return nearlyEqual(window.rect, panel.bounds, tolerance: 24)
+    if entry.isStandalone(on: panel), window.kind == .standaloneFullScreen {
+        return spansFullScreen(window.rect, on: panel.bounds)
     }
+    guard window.kind == entry.kind else { return false }
     let target = entry.relativeFrame.offsetBy(dx: panel.bounds.minX, dy: panel.bounds.minY)
     return nearlyEqual(window.rect, target)
+}
+
+private extension SavedWindow {
+    func isStandalone(on panel: Panel) -> Bool {
+        if kind == .standaloneFullScreen { return true }
+        // Older snapshots could label full-width windows with a vertical AX inset as unknown.
+        let target = relativeFrame.offsetBy(dx: panel.bounds.minX, dy: panel.bounds.minY)
+        return kind == .splitOrUnknownFullScreen && spansFullScreen(target, on: panel.bounds)
+    }
 }
 
 private func settable(_ element: AXUIElement, _ name: String) -> Bool {
@@ -160,15 +177,16 @@ private final class LayoutObserver {
     private var needsRestore = false
     private var missing: Set<WindowKey> = []
     private var restoreActive = false
-    private var fullScreenActive = false
+    private var fullScreenInFlight = false
     private var triedFullScreen: Set<WindowKey> = []
+    private var session = 0
 
     func start() {
         if FileManager.default.fileExists(atPath: saveURL.path) {
             do {
                 baseline = try JSONDecoder().decode(SavedLayout.self, from: Data(contentsOf: saveURL))
                 // If interrupted after disconnect, resume restoration before observing new positions.
-                needsRestore = baseline.pendingRestore
+                needsRestore = baseline.pendingRestore || !baseline.protectedKeys.isEmpty
             } catch {
                 log("could not read protected window snapshot; leaving it unchanged")
                 NSApp.terminate(nil)
@@ -319,6 +337,7 @@ private final class LayoutObserver {
             }
             needsRestore = true
             restoreActive = false
+            session += 1
             missing.removeAll()
             triedFullScreen.removeAll()
         }
@@ -327,7 +346,8 @@ private final class LayoutObserver {
                 if !restoreActive || priorPanels != current {
                     restoreJob?.cancel()
                     restoreActive = true
-                    missing = Set(baseline.windows.keys)
+                    session += 1
+                    missing = baseline.pendingRestore ? Set(baseline.windows.keys) : baseline.protectedKeys
                     triedFullScreen.removeAll()
                     scheduleRestore(step: 0)
                 }
@@ -375,8 +395,8 @@ private final class LayoutObserver {
     }
 
     private func scheduleRestore(step: Int) {
-        // Match the current helper's maximum window for Electron to re-register.
-        // Each pass only considers windows not seen or not restored yet.
+        // The last pass covers late Electron windows. An active full-screen
+        // transition schedules its own continuation when macOS confirms it.
         let delays: [Double] = [2, 3, 5, 10, 10]
         let job = DispatchWorkItem { [weak self] in self?.restore(step: step) }
         restoreJob = job
@@ -384,42 +404,49 @@ private final class LayoutObserver {
     }
 
     private func restore(step: Int) {
-        let current = panels()
+        restoreJob = nil
         guard restoreActive, needsRestore else { return }
+        if fullScreenInFlight {
+            let job = DispatchWorkItem { [weak self] in self?.restore(step: step) }
+            restoreJob = job
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: job)
+            return
+        }
+        let current = panels()
         guard ready(current), current == priorPanels else {
-            restoreJob = nil
             restoreActive = false
             topologyChanged()
             return
         }
         let live = Dictionary(grouping: windows(), by: \.key)
         guard ready(current), panels() == current else { restoreActive = false; topologyChanged(); return }
+        var unavailable = 0
+        var ambiguous = 0
         for key in Array(missing) {
-            guard let entry = baseline.windows[key], let panel = current[entry.panel], let options = live[key],
-                  options.count == 1 else { continue }
+            guard let entry = baseline.windows[key], let panel = current[entry.panel] else { continue }
+            guard let options = live[key] else { unavailable += 1; continue }
+            guard options.count == 1 else { ambiguous += 1; continue }
             let window = options[0]
             if matchesBaseline(window, entry, panel) {
                 missing.remove(key)
                 continue
             }
-            let target = entry.relativeFrame.offsetBy(dx: panel.bounds.minX, dy: panel.bounds.minY)
-            switch entry.kind {
-            case .ordinary:
-                guard window.kind == .ordinary else { continue }
-                if !observeOnly && settable(window.element, kAXPositionAttribute) && move(window.element, to: target),
-                   let actual = frame(window.element), nearlyEqual(actual, target) {
+            if entry.kind == .ordinary {
+                let target = entry.relativeFrame.offsetBy(dx: panel.bounds.minX, dy: panel.bounds.minY)
+                if !observeOnly, window.kind == .ordinary, settable(window.element, kAXPositionAttribute),
+                   move(window.element, to: target), let actual = frame(window.element), nearlyEqual(actual, target) {
                     missing.remove(key)
                     log("restored one ordinary window to \(entry.panel)")
                 }
-            case .standaloneFullScreen:
-                if allowFullScreen && !observeOnly && !fullScreenActive && !triedFullScreen.contains(key) &&
-                          window.kind != .splitOrUnknownFullScreen && settable(window.element, fullScreenAttribute) {
-                    triedFullScreen.insert(key)
-                    restoreFullScreen(window, panel: entry.panel)
-                }
-            case .splitOrUnknownFullScreen:
-                // Never toggle a tiled full-screen window: it can dissolve an existing Split View pair.
-                break
+            } else if allowFullScreen, !observeOnly, !triedFullScreen.contains(key), entry.isStandalone(on: panel),
+                      window.kind == .standaloneFullScreen ||
+                      (entry.kind == .standaloneFullScreen && window.kind == .ordinary),
+                      settable(window.element, fullScreenAttribute) {
+                // Only one window at a time can change Spaces. Resume this pass
+                // once the animation has settled before acting on another.
+                triedFullScreen.insert(key)
+                restoreFullScreen(window, to: panel, named: entry.panel, step: step)
+                return
             }
         }
         if !missing.isEmpty && step < 4 {
@@ -428,41 +455,91 @@ private final class LayoutObserver {
             let unresolved = Dictionary(grouping: missing.compactMap { baseline.windows[$0] }, by: \.kind).mapValues(\.count)
             baseline.finishedRestoring(unresolved: missing)
             persist()
-            log("window pass complete: unresolved ordinary=\(unresolved[.ordinary, default: 0]), full-screen=\(unresolved[.standaloneFullScreen, default: 0]), split/unknown=\(unresolved[.splitOrUnknownFullScreen, default: 0])")
-            restoreJob = nil
+            log("window pass complete: unresolved ordinary=\(unresolved[.ordinary, default: 0]), full-screen=\(unresolved[.standaloneFullScreen, default: 0]), split/unknown=\(unresolved[.splitOrUnknownFullScreen, default: 0]), unavailable=\(unavailable), ambiguous=\(ambiguous)")
             needsRestore = false
             restoreActive = false
-            // Normal recording resumes, but each unsuccessful match remains pinned
-            // to the saved baseline until it is observed there or restored later.
         }
     }
 
-    private func restoreFullScreen(_ window: Window, panel name: String) {
+    private func restoreFullScreen(_ window: Window, to panel: Panel, named name: String, step: Int) {
         let element = window.element
-        let wasFullScreen = window.kind == .standaloneFullScreen
-        if wasFullScreen {
-            guard AXUIElementSetAttributeValue(element, fullScreenAttribute as CFString, kCFBooleanFalse) == .success else { return }
+        guard let wasFullScreen: Bool = attribute(element, fullScreenAttribute) else {
+            scheduleRestore(step: step)
+            return
         }
-        fullScreenActive = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
-            defer { self.fullScreenActive = false }
+
+        let restoreSession = session
+        let topology = priorPanels
+        fullScreenInFlight = true
+        func sessionStillValid() -> Bool {
             let current = panels()
-            guard self.restoreActive, self.ready(current), self.priorPanels == current,
-                  let target = current[name], let oldFrame = frame(element),
-                  (attribute(element, fullScreenAttribute) as Bool?) == false else {
-                if wasFullScreen, !locked() {
-                    _ = AXUIElementSetAttributeValue(element, fullScreenAttribute as CFString, kCFBooleanTrue)
-                }
+            return restoreSession == session && restoreActive && needsRestore && ready(current) && topology == current
+        }
+        func finish(_ success: Bool, phase: String) {
+            fullScreenInFlight = false
+            if success { missing.remove(window.key) }
+            log("full-screen restore \(success ? "confirmed" : "unresolved") on \(name) (\(phase))")
+            guard restoreSession == session, restoreActive, needsRestore else { topologyChanged(); return }
+            restoreJob?.cancel()
+            let job = DispatchWorkItem { [weak self] in self?.restore(step: step) }
+            restoreJob = job
+            DispatchQueue.main.async(execute: job)
+        }
+        func waitFor(_ condition: @escaping () -> Bool, deadline: DispatchTime,
+                     completion: @escaping (Bool) -> Void) {
+            guard sessionStillValid() else { completion(false); return }
+            if condition() { completion(true); return }
+            guard .now() < deadline else { completion(false); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) {
+                waitFor(condition, deadline: deadline, completion: completion)
+            }
+        }
+        func setFullScreen(_ enabled: Bool) -> Bool {
+            AXUIElementSetAttributeValue(element, fullScreenAttribute as CFString,
+                                         enabled ? kCFBooleanTrue : kCFBooleanFalse) == .success
+        }
+
+        if wasFullScreen && !setFullScreen(false) {
+            finish(false, phase: "exit request rejected")
+            return
+        }
+        waitFor({
+            (attribute(element, fullScreenAttribute) as Bool?) == false && frame(element) != nil
+        }, deadline: .now() + .seconds(6)) { exited in
+            guard exited, let oldFrame = frame(element) else {
+                finish(false, phase: "waiting to exit")
                 return
             }
-            let point = CGPoint(x: target.bounds.midX - min(oldFrame.width, target.bounds.width) / 2,
-                                y: target.bounds.minY + 40)
-            _ = move(element, to: CGRect(origin: point, size: oldFrame.size), resize: false)
-            if let actual = frame(element), target.bounds.contains(CGPoint(x: actual.midX, y: actual.midY)) {
-                _ = AXUIElementSetAttributeValue(element, fullScreenAttribute as CFString, kCFBooleanTrue)
-            } else if wasFullScreen {
-                _ = AXUIElementSetAttributeValue(element, fullScreenAttribute as CFString, kCFBooleanTrue)
+            let center = CGPoint(x: panel.bounds.midX, y: panel.bounds.midY)
+            let origin = CGPoint(x: center.x - oldFrame.width / 2, y: center.y - oldFrame.height / 2)
+            let destination = CGRect(origin: origin, size: oldFrame.size)
+            func restorePriorMode() {
+                guard sessionStillValid(), (attribute(element, fullScreenAttribute) as Bool?) == false else { return }
+                _ = move(element, to: oldFrame, resize: false)
+                if wasFullScreen { _ = setFullScreen(true) }
+            }
+            guard move(element, to: destination, resize: false) else {
+                restorePriorMode()
+                finish(false, phase: "move request rejected")
+                return
+            }
+            waitFor({
+                guard let actual = frame(element) else { return false }
+                return panel.bounds.contains(CGPoint(x: actual.midX, y: actual.midY))
+            }, deadline: .now() + .seconds(2)) { moved in
+                guard moved, setFullScreen(true) else {
+                    restorePriorMode()
+                    finish(false, phase: "moving or entering")
+                    return
+                }
+                waitFor({
+                    guard (attribute(element, fullScreenAttribute) as Bool?) == true,
+                          let actual = frame(element) else { return false }
+                    return spansFullScreen(actual, on: panel.bounds)
+                }, deadline: .now() + .seconds(6)) { entered in
+                    if !entered { restorePriorMode() }
+                    finish(entered, phase: "verifying target Space")
+                }
             }
         }
     }
@@ -474,6 +551,9 @@ if args.contains("--self-test") {
     precondition(kind(isFullScreen: true, rect: display, display: display) == .standaloneFullScreen)
     precondition(kind(isFullScreen: true, rect: CGRect(x: -1280, y: 300, width: 640, height: 800), display: display) == .splitOrUnknownFullScreen)
     precondition(kind(isFullScreen: true, rect: display, display: nil) == .splitOrUnknownFullScreen)
+    let insetChrome = CGRect(x: display.minX, y: display.minY + 122, width: display.width, height: display.height - 122)
+    precondition(kind(isFullScreen: true, rect: insetChrome, display: display) == .standaloneFullScreen)
+    precondition(kind(isFullScreen: true, rect: display.offsetBy(dx: 0, dy: 200), display: display) == .splitOrUnknownFullScreen)
     print("layout classification checks passed")
     let a = WindowKey(bundle: "test.a", title: "Unresolved")
     let b = WindowKey(bundle: "test.b", title: "Restored")
