@@ -79,6 +79,51 @@ private func spansFullScreen(_ rect: CGRect, on display: CGRect) -> Bool {
         (abs(rect.minY - display.minY) <= tolerance || abs(rect.maxY - display.maxY) <= tolerance)
 }
 
+private func displayBounds() -> [CGRect] {
+    NSScreen.screens.compactMap { screen in
+        guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              CGDisplayIsActive(id.uint32Value) != 0 else { return nil }
+        return CGDisplayBounds(id.uint32Value)
+    }
+}
+
+private struct VisibleSurface {
+    let id: CGWindowID
+    let bounds: CGRect
+}
+
+private func visibleSurfaces(for pid: pid_t) -> [VisibleSurface]? {
+    guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: Any]] else { return nil }
+    return info.compactMap { window in
+        guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+              let id = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+              let raw = window[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: raw), rect.width >= 50, rect.height >= 50 else { return nil }
+        return VisibleSurface(id: id, bounds: rect)
+    }
+}
+
+private func uniqueSurface(in surfaces: [VisibleSurface], matching predicate: (CGRect) -> Bool) -> VisibleSurface? {
+    let matches = surfaces.filter { predicate($0.bounds) }
+    return matches.count == 1 ? matches.first : nil
+}
+
+private func fullScreenSurfaces(_ surfaces: [VisibleSurface], displays: [CGRect]) -> [VisibleSurface] {
+    surfaces.filter { surface in displays.contains { spansFullScreen(surface.bounds, on: $0) } }
+}
+
+private func settledFullScreenSurfaceID(_ surfaces: [VisibleSurface], on display: CGRect,
+                                        allDisplays: [CGRect], allowing existingIDs: Set<CGWindowID>) -> CGWindowID? {
+    guard let target = uniqueSurface(in: surfaces, matching: { spansFullScreen($0, on: display) }),
+          !existingIDs.contains(target.id),
+          fullScreenSurfaces(surfaces, displays: allDisplays).allSatisfy({
+              $0.id == target.id || existingIDs.contains($0.id)
+          }) else { return nil }
+    return target.id
+}
+
 private func kind(isFullScreen: Bool, rect: CGRect, display: CGRect?) -> Kind {
     guard isFullScreen else { return .ordinary }
     guard let display, spansFullScreen(rect, on: display) else { return .splitOrUnknownFullScreen }
@@ -123,13 +168,16 @@ private struct SavedLayout: Codable, Equatable {
 private struct Window {
     let key: WindowKey
     let element: AXUIElement
+    let pid: pid_t
     let rect: CGRect
     let kind: Kind
 }
 
 private func matchesBaseline(_ window: Window, _ entry: SavedWindow, _ panel: Panel) -> Bool {
     if entry.isStandalone(on: panel), window.kind == .standaloneFullScreen {
-        return spansFullScreen(window.rect, on: panel.bounds)
+        guard spansFullScreen(window.rect, on: panel.bounds),
+              let surfaces = visibleSurfaces(for: window.pid) else { return false }
+        return uniqueSurface(in: surfaces) { spansFullScreen($0, on: panel.bounds) } != nil
     }
     guard window.kind == entry.kind else { return false }
     let target = entry.relativeFrame.offsetBy(dx: panel.bounds.minX, dy: panel.bounds.minY)
@@ -179,6 +227,7 @@ private final class LayoutObserver {
     private var restoreActive = false
     private var fullScreenInFlight = false
     private var triedFullScreen: Set<WindowKey> = []
+    private var activatedForRestore: Set<String> = []
     private var session = 0
 
     func start() {
@@ -272,11 +321,7 @@ private final class LayoutObserver {
     }
 
     private func windows() -> [Window] {
-        let displays = NSScreen.screens.compactMap { screen -> CGRect? in
-            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-                  CGDisplayIsActive(id.uint32Value) != 0 else { return nil }
-            return CGDisplayBounds(id.uint32Value)
-        }
+        let displays = displayBounds()
         return NSWorkspace.shared.runningApplications.flatMap { app -> [Window] in
             guard app.activationPolicy == .regular, app.processIdentifier != getpid(),
                   let bundle = app.bundleIdentifier else { return [] }
@@ -303,7 +348,7 @@ private final class LayoutObserver {
                 let title: String = attribute(element, kAXTitleAttribute) ?? ""
                 let isFullScreen: Bool = attribute(element, fullScreenAttribute) ?? false
                 let display = displays.first { $0.contains(CGPoint(x: rect.midX, y: rect.midY)) }
-                return Window(key: WindowKey(bundle: bundle, title: title), element: element, rect: rect,
+                return Window(key: WindowKey(bundle: bundle, title: title), element: element, pid: app.processIdentifier, rect: rect,
                               kind: kind(isFullScreen: isFullScreen, rect: rect, display: display))
             }
         }
@@ -340,6 +385,7 @@ private final class LayoutObserver {
             session += 1
             missing.removeAll()
             triedFullScreen.removeAll()
+            activatedForRestore.removeAll()
         }
         if ready(current) {
             if needsRestore {
@@ -349,6 +395,7 @@ private final class LayoutObserver {
                     session += 1
                     missing = baseline.pendingRestore ? Set(baseline.windows.keys) : baseline.protectedKeys
                     triedFullScreen.removeAll()
+                    activatedForRestore.removeAll()
                     scheduleRestore(step: 0)
                 }
             } else {
@@ -394,13 +441,26 @@ private final class LayoutObserver {
         log("saved external windows from events: ordinary=\(counts[.ordinary, default: 0]), full-screen=\(counts[.standaloneFullScreen, default: 0]), split/unknown=\(counts[.splitOrUnknownFullScreen, default: 0]), protected=\(baseline.protectedKeys.count)")
     }
 
-    private func scheduleRestore(step: Int) {
+    private func scheduleRestore(step: Int, after delay: Double? = nil) {
         // The last pass covers late Electron windows. An active full-screen
         // transition schedules its own continuation when macOS confirms it.
         let delays: [Double] = [2, 3, 5, 10, 10]
         let job = DispatchWorkItem { [weak self] in self?.restore(step: step) }
         restoreJob = job
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[step], execute: job)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (delay ?? delays[step]), execute: job)
+    }
+
+    private func revealFullScreenSource(for bundles: Set<String>) -> Bool {
+        for bundle in bundles.subtracting(activatedForRestore).sorted() {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+            guard apps.count == 1, let app = apps.first, !app.isActive, !app.isHidden else { continue }
+            activatedForRestore.insert(bundle)
+            if app.activate(options: []) {
+                log("requested activation to reveal a full-screen source")
+                return true
+            }
+        }
+        return false
     }
 
     private func restore(step: Int) {
@@ -422,9 +482,16 @@ private final class LayoutObserver {
         guard ready(current), panels() == current else { restoreActive = false; topologyChanged(); return }
         var unavailable = 0
         var ambiguous = 0
+        var sourcesToReveal: Set<String> = []
         for key in Array(missing) {
             guard let entry = baseline.windows[key], let panel = current[entry.panel] else { continue }
-            guard let options = live[key] else { unavailable += 1; continue }
+            let canRestoreFullScreen = allowFullScreen && !observeOnly && entry.isStandalone(on: panel) &&
+                !triedFullScreen.contains(key)
+            guard let options = live[key] else {
+                unavailable += 1
+                if canRestoreFullScreen { sourcesToReveal.insert(key.bundle) }
+                continue
+            }
             guard options.count == 1 else { ambiguous += 1; continue }
             let window = options[0]
             if matchesBaseline(window, entry, panel) {
@@ -438,16 +505,20 @@ private final class LayoutObserver {
                     missing.remove(key)
                     log("restored one ordinary window to \(entry.panel)")
                 }
-            } else if allowFullScreen, !observeOnly, !triedFullScreen.contains(key), entry.isStandalone(on: panel),
+            } else if canRestoreFullScreen,
                       window.kind == .standaloneFullScreen ||
                       (entry.kind == .standaloneFullScreen && window.kind == .ordinary),
                       settable(window.element, fullScreenAttribute) {
                 // Only one window at a time can change Spaces. Resume this pass
                 // once the animation has settled before acting on another.
-                triedFullScreen.insert(key)
-                restoreFullScreen(window, to: panel, named: entry.panel, step: step)
-                return
+                if restoreFullScreen(window, to: panel, named: entry.panel, step: step) { return }
+                sourcesToReveal.insert(key.bundle)
             }
+        }
+        if !sourcesToReveal.isEmpty, ready(current), panels() == current,
+           revealFullScreenSource(for: sourcesToReveal) {
+            scheduleRestore(step: step, after: 1)
+            return
         }
         if !missing.isEmpty && step < 4 {
             scheduleRestore(step: step + 1)
@@ -461,15 +532,24 @@ private final class LayoutObserver {
         }
     }
 
-    private func restoreFullScreen(_ window: Window, to panel: Panel, named name: String, step: Int) {
+    private func restoreFullScreen(_ window: Window, to panel: Panel, named name: String, step: Int) -> Bool {
         let element = window.element
-        guard let wasFullScreen: Bool = attribute(element, fullScreenAttribute) else {
-            scheduleRestore(step: step)
-            return
+        let displays = displayBounds()
+        guard let wasFullScreen: Bool = attribute(element, fullScreenAttribute),
+              let initial = visibleSurfaces(for: window.pid),
+              let start = uniqueSurface(in: initial, matching: { bounds in
+                  if wasFullScreen {
+                      return displays.contains { spansFullScreen(window.rect, on: $0) && spansFullScreen(bounds, on: $0) }
+                  }
+                  return nearlyEqual(bounds, window.rect, tolerance: 8)
+              }) else {
+            return false
         }
+        let otherFullScreenIDs = Set(fullScreenSurfaces(initial, displays: displays).map(\.id)).subtracting([start.id])
 
         let restoreSession = session
         let topology = priorPanels
+        triedFullScreen.insert(window.key)
         fullScreenInFlight = true
         func sessionStillValid() -> Bool {
             let current = panels()
@@ -498,50 +578,80 @@ private final class LayoutObserver {
             AXUIElementSetAttributeValue(element, fullScreenAttribute as CFString,
                                          enabled ? kCFBooleanTrue : kCFBooleanFalse) == .success
         }
+        func ordinarySurface(at destination: CGRect? = nil) -> CGRect? {
+            guard (attribute(element, fullScreenAttribute) as Bool?) == false, let actual = frame(element),
+                  let surfaces = visibleSurfaces(for: window.pid),
+                  let ordinary = uniqueSurface(in: surfaces, matching: { nearlyEqual($0, actual, tolerance: 8) }),
+                  fullScreenSurfaces(surfaces, displays: displays).allSatisfy({
+                      otherFullScreenIDs.contains($0.id) || (!wasFullScreen && $0.id == ordinary.id)
+                  }) else { return nil }
+            if let destination, !destination.contains(CGPoint(x: actual.midX, y: actual.midY)) { return nil }
+            return actual
+        }
 
         if wasFullScreen && !setFullScreen(false) {
             finish(false, phase: "exit request rejected")
-            return
+            return true
         }
         waitFor({
-            (attribute(element, fullScreenAttribute) as Bool?) == false && frame(element) != nil
+            ordinarySurface() != nil
         }, deadline: .now() + .seconds(6)) { exited in
-            guard exited, let oldFrame = frame(element) else {
-                finish(false, phase: "waiting to exit")
+            guard exited, let oldFrame = ordinarySurface() else {
+                finish(false, phase: "waiting for the ordinary surface")
                 return
             }
             let center = CGPoint(x: panel.bounds.midX, y: panel.bounds.midY)
             let origin = CGPoint(x: center.x - oldFrame.width / 2, y: center.y - oldFrame.height / 2)
             let destination = CGRect(origin: origin, size: oldFrame.size)
-            func restorePriorMode() {
-                guard sessionStillValid(), (attribute(element, fullScreenAttribute) as Bool?) == false else { return }
-                _ = move(element, to: oldFrame, resize: false)
-                if wasFullScreen { _ = setFullScreen(true) }
+            func restorePriorMode(phase: String) {
+                guard sessionStillValid(), ordinarySurface() != nil,
+                      move(element, to: oldFrame, resize: false) else {
+                    finish(false, phase: phase)
+                    return
+                }
+                waitFor({ ordinarySurface().map { nearlyEqual($0, oldFrame, tolerance: 8) } ?? false },
+                        deadline: .now() + .seconds(2)) { returned in
+                    if returned && wasFullScreen { _ = setFullScreen(true) }
+                    finish(false, phase: phase)
+                }
             }
             guard move(element, to: destination, resize: false) else {
-                restorePriorMode()
-                finish(false, phase: "move request rejected")
+                restorePriorMode(phase: "move request rejected")
                 return
             }
             waitFor({
-                guard let actual = frame(element) else { return false }
-                return panel.bounds.contains(CGPoint(x: actual.midX, y: actual.midY))
+                ordinarySurface(at: panel.bounds) != nil
             }, deadline: .now() + .seconds(2)) { moved in
                 guard moved, setFullScreen(true) else {
-                    restorePriorMode()
-                    finish(false, phase: "moving or entering")
+                    restorePriorMode(phase: "moving or entering")
                     return
                 }
+                var stableSurface: (id: CGWindowID, since: DispatchTime)?
                 waitFor({
                     guard (attribute(element, fullScreenAttribute) as Bool?) == true,
-                          let actual = frame(element) else { return false }
-                    return spansFullScreen(actual, on: panel.bounds)
+                          let actual = frame(element), spansFullScreen(actual, on: panel.bounds),
+                          let surfaces = visibleSurfaces(for: window.pid),
+                          let id = settledFullScreenSurfaceID(surfaces, on: panel.bounds, allDisplays: displays,
+                                                             allowing: otherFullScreenIDs) else {
+                        stableSurface = nil
+                        return false
+                    }
+                    let now = DispatchTime.now()
+                    if let stableSurface, stableSurface.id == id {
+                        return now >= stableSurface.since + .milliseconds(500)
+                    }
+                    stableSurface = (id, now)
+                    return false
                 }, deadline: .now() + .seconds(6)) { entered in
-                    if !entered { restorePriorMode() }
-                    finish(entered, phase: "verifying target Space")
+                    if entered {
+                        finish(true, phase: "checking the target and source surfaces")
+                    } else {
+                        restorePriorMode(phase: "checking the target and source surfaces")
+                    }
                 }
             }
         }
+        return true
     }
 }
 
@@ -555,6 +665,16 @@ if args.contains("--self-test") {
     precondition(kind(isFullScreen: true, rect: insetChrome, display: display) == .standaloneFullScreen)
     precondition(kind(isFullScreen: true, rect: display.offsetBy(dx: 0, dy: 200), display: display) == .splitOrUnknownFullScreen)
     print("layout classification checks passed")
+    let builtIn = CGRect(x: 0, y: 0, width: 1470, height: 956)
+    let surfaces = [display, builtIn]
+    let restoredSurface = VisibleSurface(id: 1, bounds: display)
+    let staleSurface = VisibleSurface(id: 2, bounds: builtIn)
+    let menuBar = VisibleSurface(id: 3, bounds: CGRect(x: display.minX, y: display.minY, width: display.width, height: 32))
+    precondition(settledFullScreenSurfaceID([restoredSurface, menuBar], on: display, allDisplays: surfaces, allowing: []) == restoredSurface.id)
+    precondition(settledFullScreenSurfaceID([restoredSurface, staleSurface], on: display, allDisplays: surfaces, allowing: []) == nil)
+    precondition(settledFullScreenSurfaceID([restoredSurface], on: display, allDisplays: surfaces, allowing: [restoredSurface.id]) == nil)
+    precondition(settledFullScreenSurfaceID([restoredSurface, staleSurface], on: display, allDisplays: surfaces, allowing: [staleSurface.id]) == restoredSurface.id)
+    print("full-screen validation rejects a leftover source surface")
     let a = WindowKey(bundle: "test.a", title: "Unresolved")
     let b = WindowKey(bundle: "test.b", title: "Restored")
     let first = SavedWindow(key: a, panel: "FlipGo-D1", kind: .ordinary, relativeFrame: display)
